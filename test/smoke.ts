@@ -3,7 +3,6 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import plugin from "../index.ts"
-import tuiPlugin from "../tui.ts"
 
 const ids = [
   "deepseek-flash",
@@ -71,10 +70,39 @@ const catalog = {
       },
     },
   },
+  "z-vendor": {
+    models: {
+      "tie-break-model": { name: "From Z", limit: { context: 16_000, output: 2_000 }, modalities: { input: ["text"], output: ["text"] } },
+    },
+  },
+  "a-vendor": {
+    models: {
+      "tie-break-model": { name: "From A", limit: { context: 32_000, output: 4_000 }, modalities: { input: ["text"], output: ["text"] } },
+    },
+  },
+  "llmgateway": {
+    models: {
+      "mimo-v2.6-flash": {
+        name: "MiMo V2.6 Flash (LLMGateway)",
+        limit: { context: 1_048_576, output: 65_536 },
+        modalities: { input: ["text"], output: ["text"] },
+        reasoning_options: [{ type: "effort", values: ["none", "minimal", "low", "medium", "high", "xhigh", "max"] }],
+      },
+    },
+  },
+  "xiaomi-token-plan-ams": {
+    models: {
+      "mimo-v2.6-flash": {
+        name: "MiMo V2.6 Flash",
+        limit: { context: 1_048_576, output: 65_536 },
+        modalities: { input: ["text"], output: ["text"] },
+        reasoning_options: [{ type: "toggle" }],
+      },
+    },
+  },
 }
 
 type FakeState = {
-  authHeader: string | undefined
   stored: unknown
   storageRemovals: number
   replacedModels: Array<Record<string, any>>
@@ -86,34 +114,22 @@ type FakeState = {
   integration: Record<string, any> | undefined
   integrationMethods: Array<Record<string, any>>
   removedMethods: Array<{ integrationID: string; method: Record<string, any> }>
-  agents: Map<string, Record<string, any>>
-  skills: Map<string, Record<string, any>>
-  tools: Map<string, Record<string, any>>
-  commands: Array<{ name: string; description?: string; execute: (input: any) => Promise<void> }>
-  synthetic: Array<Record<string, any>>
-  prompts: Array<Record<string, any>>
 }
 
 const originalFetch = globalThis.fetch
 let lastAuth: string | undefined
 let remoteCatalogFetches = 0
 let gatewayIds = ids
-let lastChatRequest: Record<string, any> | undefined
+let gatewayFetches = 0
 
 globalThis.fetch = async (input, init) => {
   const url = String(input)
   if (url.includes("/v1/models")) {
+    gatewayFetches++
     lastAuth = new Headers(init?.headers).get("authorization") ?? undefined
     return Response.json({ data: gatewayIds.map((id) => ({ id })) })
   }
-  if (url.includes("/v1/chat/completions")) {
-    lastAuth = new Headers(init?.headers).get("authorization") ?? undefined
-    lastChatRequest = JSON.parse(String(init?.body ?? "{}"))
-    return Response.json({
-      choices: [{ message: { content: `[dev-kb reply] handled: ${lastChatRequest?.messages?.[0]?.content ?? ""}` } }],
-    })
-  }
-  if (url === "https://models.dev/api.json") {
+  if (url.startsWith("https://models.dev/api.json")) {
     remoteCatalogFetches++
     return Response.json(catalog)
   }
@@ -136,7 +152,6 @@ function createContext(options: {
   failIntegrationRegistration?: boolean
 } = {}) {
   const state: FakeState = {
-    authHeader: undefined,
     stored: undefined,
     storageRemovals: 0,
     replacedModels: [],
@@ -148,117 +163,7 @@ function createContext(options: {
     integration: undefined,
     integrationMethods: [],
     removedMethods: [],
-    agents: new Map(),
-    skills: new Map(),
-    tools: new Map(),
-    commands: [],
-    synthetic: [],
-    prompts: [],
   }
-
-  const removedProviders = new Set<string>()
-  const transforms: Array<(editor: any) => void> = []
-  const agentTransforms: Array<(editor: any) => void> = []
-  const skillTransforms: Array<(editor: any) => void> = []
-  const toolTransforms: Array<(editor: any) => void> = []
-  const commandTransforms: Array<(editor: any) => void> = []
-
-  const makeEditor = () => ({
-    get: (providerID: string) =>
-      removedProviders.has(providerID)
-        ? undefined
-        : {
-            provider: { id: "sailing3d", settings: { customOption: true, apiKey: "{env:SAILING3D_API_KEY}" } },
-            models: new Map([[configuredModel.id, configuredModel], ...Object.entries(options.configuredOnly ?? {})]),
-          },
-    add: (input: { info: { id: string }; models: Array<Record<string, any>> }) => {
-      state.addedProviderID = input.info.id
-      state.addedModels = input.models
-    },
-    update: (_id: string, mutate: (provider: any) => void) => {
-      const provider: Record<string, any> = {
-        name: "old name",
-        activation: "enabled",
-        package: "old",
-        settings: { customOption: true, apiKey: "{env:SAILING3D_API_KEY}" },
-      }
-      mutate(provider)
-      state.updatedProvider = provider
-    },
-    remove: (providerID: string) => {
-      removedProviders.add(providerID)
-      state.removedProviders.push(providerID)
-    },
-    models: {
-      set: (_id: string, models: Array<Record<string, any>>) => {
-        state.replacedModels = models
-      },
-      update: () => {},
-      remove: () => {},
-    },
-  })
-
-  const makeAgentEditor = () => ({
-    list: () => [...state.agents.values()],
-    get: (id: string) => state.agents.get(id),
-    default: () => {},
-    update: (id: string, mutate: (agent: Record<string, any>) => void) => {
-      const agent = state.agents.get(id) ?? {
-        id,
-        name: id,
-        request: { settings: {}, headers: {}, body: {} },
-        mode: "primary",
-        hidden: false,
-        permissions: [],
-      }
-      mutate(agent)
-      state.agents.set(id, agent)
-    },
-    remove: (id: string) => {
-      state.agents.delete(id)
-    },
-  })
-
-  const makeSkillEditor = () => ({
-    list: () => [...state.skills.values()],
-    get: (id: string) => state.skills.get(id),
-    add: (skill: Record<string, any>) => {
-      state.skills.set(skill.id, { ...skill })
-    },
-    update: (id: string, mutate: (skill: Record<string, any>) => void) => {
-      const existing = state.skills.get(id)
-      if (!existing) return
-      mutate(existing)
-      state.skills.set(id, existing)
-    },
-    remove: (id: string) => {
-      state.skills.delete(id)
-    },
-  })
-
-  const makeToolEditor = () => ({
-    list: () => [...state.tools.values()],
-    get: (id: string) => state.tools.get(id),
-    namespace: () => {},
-    add: (tool: Record<string, any>) => {
-      state.tools.set(tool.name, { ...tool, id: tool.name })
-    },
-    update: (id: string, mutate: (tool: Record<string, any>) => void) => {
-      const existing = state.tools.get(id)
-      if (!existing) return
-      mutate(existing)
-      state.tools.set(id, existing)
-    },
-    remove: (id: string) => {
-      state.tools.delete(id)
-    },
-  })
-
-  const makeCommandEditor = () => ({
-    add: (definition: { name: string; description?: string; execute: (input: any) => Promise<void> }) => {
-      state.commands.push(definition)
-    },
-  })
 
   const configuredModel = {
     id: "deepseek-flash",
@@ -269,10 +174,62 @@ function createContext(options: {
     settings: { temperature: 0.2 },
   }
 
+  const removedProviders = new Set<string>()
+  const transforms: Array<(editor: any) => void> = []
+  let providerSettings: Record<string, unknown> = {
+    customOption: true,
+    ...(options.configuredApiKey ? { apiKey: options.configuredApiKey } : { apiKey: "{env:SAILING3D_API_KEY}" }),
+  }
+  let providerModels = new Map<string, Record<string, any>>([
+    [configuredModel.id, configuredModel],
+    ...Object.entries(options.configuredOnly ?? {}),
+  ])
+
+  const makeEditor = () => ({
+    get: (providerID: string) =>
+      removedProviders.has(providerID)
+        ? undefined
+        : {
+            provider: { id: "sailing3d", settings: { ...providerSettings } },
+            models: new Map(providerModels),
+          },
+    add: (input: { info: { id: string; settings?: Record<string, unknown> }; models: Array<Record<string, any>> }) => {
+      removedProviders.delete(input.info.id)
+      state.addedProviderID = input.info.id
+      state.addedModels = input.models
+      if (input.info.settings) providerSettings = { ...input.info.settings }
+      providerModels = new Map(input.models.map((m) => [m.id, m]))
+    },
+    update: (_id: string, mutate: (provider: any) => void) => {
+      const provider: Record<string, any> = {
+        name: "old name",
+        activation: "enabled",
+        package: "old",
+        settings: { ...providerSettings },
+      }
+      mutate(provider)
+      providerSettings = { ...provider.settings }
+      state.updatedProvider = provider
+    },
+    remove: (providerID: string) => {
+      removedProviders.add(providerID)
+      state.removedProviders.push(providerID)
+    },
+    models: {
+      set: (_id: string, models: Array<Record<string, any>>) => {
+        state.replacedModels = models
+        providerModels = new Map(models.map((m) => [m.id, m]))
+      },
+      update: () => {},
+      remove: () => {},
+    },
+  })
+
   const context = {
     options: { catalogFile, ...(options.options ?? {}) },
     provider: {
-      get: async () => ({ data: { settings: options.configuredApiKey ? { apiKey: options.configuredApiKey } : {} } }),
+      // Reflect live mutated provider settings so literal apiKey overwrite bugs are caught.
+      get: async () => ({ data: { settings: { ...providerSettings } } }),
       transform: async (callback: (editor: any) => void) => {
         transforms.push(callback)
         callback(makeEditor())
@@ -281,33 +238,6 @@ function createContext(options: {
         state.reloads++
         // The real host re-applies every registered transform on reload.
         for (const callback of transforms) callback(makeEditor())
-      },
-    },
-    agent: {
-      transform: async (callback: (editor: any) => void) => {
-        agentTransforms.push(callback)
-        callback(makeAgentEditor())
-      },
-      reload: async () => {
-        for (const callback of agentTransforms) callback(makeAgentEditor())
-      },
-    },
-    skill: {
-      transform: async (callback: (editor: any) => void) => {
-        skillTransforms.push(callback)
-        callback(makeSkillEditor())
-      },
-      reload: async () => {
-        for (const callback of skillTransforms) callback(makeSkillEditor())
-      },
-    },
-    tool: {
-      transform: async (callback: (editor: any) => void) => {
-        toolTransforms.push(callback)
-        callback(makeToolEditor())
-      },
-      reload: async () => {
-        for (const callback of toolTransforms) callback(makeToolEditor())
       },
     },
     integration: {
@@ -336,26 +266,6 @@ function createContext(options: {
       connection: {
         active: async () => (options.connectKey ? { type: "credential", id: "cred_test", label: "Sailing3D Gateway", method: "key" } : undefined),
         resolve: async () => (options.connectKey ? { type: "key", key: options.connectKey } : undefined),
-      },
-    },
-    command: {
-      transform: async (callback: (editor: any) => void) => {
-        commandTransforms.push(callback)
-        callback(makeCommandEditor())
-      },
-      list: async () => ({ data: state.commands.map(({ name, description }) => ({ name, description })) }),
-      reload: async () => {
-        state.commands = []
-        for (const callback of commandTransforms) callback(makeCommandEditor())
-      },
-    },
-    session: {
-      get: async () => ({ id: "ses_test", model: { providerID: "sailing3d", id: "kimi-for-coding" } }),
-      synthetic: async (input: Record<string, any>) => {
-        state.synthetic.push(input)
-      },
-      prompt: async (input: Record<string, any>) => {
-        state.prompts.push(input)
       },
     },
     event: {
@@ -388,17 +298,22 @@ function createContext(options: {
   return { context, state }
 }
 
-// 1. An explicit provider key wins over /connect, and SAILING3D_API_KEY in the
-//    process environment is ignored entirely.
+// 1. An explicit provider key wins over /connect, survives transform + refresh,
+//    and SAILING3D_API_KEY in the process environment is ignored entirely.
 process.env.SAILING3D_API_KEY = "env-key"
 {
-  const { context, state } = createContext({ connectKey: "connect-key", configuredApiKey: "literal-key" })
+  const { context, state } = createContext({
+    connectKey: undefined,
+    configuredApiKey: "literal-key",
+    emitEvents: ["models-dev.refreshed"],
+    eventDelayMs: 20,
+  })
   const cleanup = await plugin.setup(context)
   assert.equal(lastAuth, "Bearer literal-key")
   assert.equal(state.addedProviderID, undefined)
   assert.deepEqual(state.replacedModels.map(({ id }) => id), ids)
   assert.equal(state.updatedProvider?.integrationID, "sailing3d")
-  assert.equal(state.updatedProvider?.settings.apiKey, "{env:SAILING3D_API_KEY}")
+  assert.equal(state.updatedProvider?.settings.apiKey, "literal-key", "explicit literal apiKey must not be overwritten by placeholder")
   assert.equal(state.updatedProvider?.settings.customOption, true)
   assert.ok(state.replacedModels.every((model) => model.limit.context > 0 && model.limit.output > 0))
   assert.ok(state.replacedModels.every((model) => model.capabilities.output.includes("text")))
@@ -432,6 +347,11 @@ process.env.SAILING3D_API_KEY = "env-key"
   assert.deepEqual(state.removedMethods, [
     { integrationID: "sailing3d", method: { type: "env", names: ["SAILING3D_API_KEY"] } },
   ])
+  // Subsequent refresh must still authenticate with the preserved literal key.
+  lastAuth = undefined
+  await new Promise((resolve) => setTimeout(resolve, 450))
+  assert.equal(lastAuth, "Bearer literal-key")
+  assert.equal(state.removedProviders.length, 0)
   await cleanup?.()
 }
 
@@ -441,6 +361,7 @@ process.env.SAILING3D_API_KEY = "env-key"
   const { context, state } = createContext({ connectKey: "connect-key" })
   const cleanup = await plugin.setup(context)
   assert.equal(lastAuth, "Bearer connect-key")
+  assert.equal(state.updatedProvider?.settings.apiKey, "{env:SAILING3D_API_KEY}")
   assert.deepEqual(state.replacedModels.map(({ id }) => id), ids)
   await cleanup?.()
 }
@@ -490,7 +411,7 @@ process.env.SAILING3D_API_KEY = "env-key"
 {
   const { context, state } = createContext({ emitEvents: ["models-dev.refreshed"], connectKey: "connect-key" })
   const cleanup = await plugin.setup(context)
-  await new Promise((resolve) => setTimeout(resolve, 500))
+  await new Promise((resolve) => setTimeout(resolve, 450))
   assert.ok(state.reloads >= 1, "expected a provider reload after models-dev.refreshed")
   await cleanup?.()
 }
@@ -513,18 +434,26 @@ process.env.SAILING3D_API_KEY = "env-key"
   await cleanup?.()
 }
 
-// 8. catalogFallback is on by default and fetches models.dev when the cache is missing.
+// 8. catalogFallback is on by default and fetches models.dev when the cache is missing;
+//    subsequent refreshes reuse the in-memory remote snapshot instead of refetching.
 {
   const before = remoteCatalogFetches
   const { context, state } = createContext({
-    options: { catalogFile: join(catalogDir, "missing-fallback.json") },
+    options: {
+      catalogFile: join(catalogDir, "missing-fallback.json"),
+      catalogFallback: "https://models.dev/api.json?case=8",
+    },
     connectKey: "connect-key",
+    emitEvents: ["models-dev.refreshed"],
+    eventDelayMs: 20,
   })
   const cleanup = await plugin.setup(context)
   assert.equal(remoteCatalogFetches, before + 1)
   const glm = state.replacedModels.find(({ id }) => id === "glm-5.3")!
   assert.equal(glm.cost[0].output, 2)
   assert.equal(glm.family, "glm")
+  await new Promise((resolve) => setTimeout(resolve, 450))
+  assert.equal(remoteCatalogFetches, before + 1, "expected in-memory cache to avoid redundant remote catalog fetch")
   await cleanup?.()
 }
 
@@ -547,7 +476,7 @@ process.env.SAILING3D_API_KEY = "env-key"
   assert.deepEqual(state.removedProviders, [])
   // Log out while the plugin is still running.
   options.connectKey = undefined
-  await new Promise((resolve) => setTimeout(resolve, 500))
+  await new Promise((resolve) => setTimeout(resolve, 450))
   assert.deepEqual(state.removedProviders, ["sailing3d"])
   assert.ok(state.reloads >= 1, "expected a provider reload after the credential disappeared")
   assert.ok(state.storageRemovals >= 1, "expected the cached inventory to be cleared")
@@ -584,7 +513,7 @@ process.env.SAILING3D_API_KEY = "env-key"
   assert.equal(state.addedProviderID, undefined)
   // The user pastes a key through /connect.
   options.connectKey = "connect-key"
-  await new Promise((resolve) => setTimeout(resolve, 600))
+  await new Promise((resolve) => setTimeout(resolve, 500))
   assert.equal(state.addedProviderID, "sailing3d")
   assert.deepEqual(state.addedModels.map(({ id }) => id), ids)
   assert.ok(state.stored, "expected the inventory to be persisted after connecting")
@@ -592,78 +521,7 @@ process.env.SAILING3D_API_KEY = "env-key"
   await cleanup?.()
 }
 
-// 13. /sailing3d-refresh re-queries the gateway on demand and reports back into
-//     the session.
-{
-  const { context, state } = createContext({ connectKey: "connect-key", options: { catalog: false } })
-  const cleanup = await plugin.setup(context)
-  const command = state.commands.find(({ name }) => name === "sailing3d-refresh")
-  assert.ok(command, "expected the manual refresh command to be registered")
-  assert.ok(command.description, "the command needs a description for the palette")
-  const reloadsBefore = state.reloads
-  lastAuth = undefined
-  await command.execute({ sessionID: "ses_test" })
-  assert.equal(lastAuth, "Bearer connect-key", "the command must re-query the gateway")
-  assert.ok(state.reloads > reloadsBefore, "the command must republish the provider")
-  assert.deepEqual(state.synthetic.length, 1)
-  assert.match(state.synthetic[0].text, /refreshed \d+ models/)
-  assert.equal(state.synthetic[0].sessionID, "ses_test")
-  assert.equal(state.synthetic[0].resume, false)
-  await cleanup?.()
-}
-// 14. The TUI companion turns the refresh summary into a toast, and only that.
-{
-  let handler: ((event: any) => void) | undefined
-  const toasts: Array<Record<string, any>> = []
-  const cleanup = await tuiPlugin.setup({
-    data: {
-      on: (type: string, next: (event: any) => void) => {
-        assert.equal(type, "session.inbox.enqueued")
-        handler = next
-        return () => {
-          handler = undefined
-        }
-      },
-    },
-    ui: { toast: { show: (options: Record<string, any>) => toasts.push(options) } },
-  } as any)
-  assert.ok(handler, "expected the TUI plugin to subscribe")
-
-  const enqueue = (item: Record<string, any>) => handler!({ data: { sessionID: "ses_test", inboxID: "inbox_1", item } })
-
-  // Unrelated inbox traffic never toasts.
-  enqueue({ type: "user", payload: { text: "hello" } })
-  enqueue({ type: "synthetic", payload: { text: "The server restarted", description: "Continuing after restart" } })
-  enqueue({ type: "synthetic", payload: { text: "[sailing3d-model-sync] quiet", description: "something else" } })
-  assert.equal(toasts.length, 0, "only our own summaries may toast")
-
-  enqueue({
-    type: "synthetic",
-    payload: { text: "[sailing3d-model-sync] refreshed 8 models from https://ai-api.sailing3d.cn/v1/models in 1.4s", description: "Sailing3D model sync" },
-  })
-  assert.equal(toasts.length, 1)
-  assert.equal(toasts[0].variant, "success")
-  assert.equal(toasts[0].title, "Sailing3D model sync")
-  assert.match(toasts[0].message, /^refreshed 8 models from https:\/\/ai-api\.sailing3d\.cn\/v1\/models/)
-  assert.ok(!toasts[0].message.includes("[sailing3d-model-sync]"), "the prefix belongs to the transcript line")
-
-  enqueue({
-    type: "synthetic",
-    payload: { text: "[sailing3d-model-sync] refresh failed (HTTP 500); kept the previous 8 models (after 1.2s)", description: "Sailing3D model sync" },
-  })
-  assert.equal(toasts[1].variant, "error")
-
-  enqueue({
-    type: "synthetic",
-    payload: { text: "[sailing3d-model-sync] no credential for Sailing3D Gateway; removed the provider and cleared the cached inventory", description: "Sailing3D model sync" },
-  })
-  assert.equal(toasts[2].variant, "warning")
-
-  await cleanup?.()
-  assert.equal(handler, undefined, "cleanup must unsubscribe")
-}
-
-// 15. Reasoning variants are generated from the models.dev catalog.
+// 13. Reasoning variants are generated from the models.dev catalog.
 {
   const { context, state } = createContext({ connectKey: "connect-key" })
   const cleanup = await plugin.setup(context)
@@ -698,7 +556,7 @@ process.env.SAILING3D_API_KEY = "env-key"
   await cleanup?.()
 }
 
-// 16. catalogVariants turns generation off, variantEfforts narrows it.
+// 14. catalogVariants turns generation off, variantEfforts narrows it.
 {
   const { context, state } = createContext({ options: { catalogVariants: false }, connectKey: "connect-key" })
   const cleanup = await plugin.setup(context)
@@ -719,122 +577,131 @@ process.env.SAILING3D_API_KEY = "env-key"
   await cleanup?.()
 }
 
-// 17. Explicitly configured variants win over generated ones.
+// 15. Explicitly configured non-empty variants win, while default empty arrays do not block generated metadata.
 {
-  const configured = {
-    id: "deepseek-v4.1-flash",
-    variants: [{ id: "mine", body: { reasoning_effort: "high" } }],
-  }
   const { context, state } = createContext({
     connectKey: "connect-key",
-    configuredOnly: { "deepseek-v4.1-flash": configured },
+    configuredOnly: {
+      "deepseek-v4.1-flash": {
+        id: "deepseek-v4.1-flash",
+        variants: [{ id: "mine", body: { reasoning_effort: "high" } }],
+      },
+      "glm-5.3": {
+        id: "glm-5.3",
+        variants: [],
+        cost: [],
+      },
+    },
   })
   const cleanup = await plugin.setup(context)
   const deepseek = state.replacedModels.find(({ id }) => id === "deepseek-v4.1-flash")!
   assert.deepEqual(deepseek.variants, [{ id: "mine", body: { reasoning_effort: "high" } }])
+  const glm = state.replacedModels.find(({ id }) => id === "glm-5.3")!
+  assert.equal(glm.variants.length, 3, "empty configured variants array must not block catalogVariants")
+  assert.equal(glm.cost[0].output, 2, "empty configured cost array must not block catalog cost")
   await cleanup?.()
 }
 
-// 18. Without `dev-kb` in `/v1/models` (or without any API key on first install),
-//     `@kb-agent`, `dev-kb` skill, `dev_kb` tool, and `/kb-*` commands are NOT exposed.
+// 16. Removed gateway models are NOT resurrected on reload.
 {
-  // First install: no API key
-  const { context: ctxNoKey, state: stateNoKey } = createContext()
-  const cleanupNoKey = await plugin.setup(ctxNoKey)
-  assert.equal(stateNoKey.agents.get("kb-agent"), undefined)
-  assert.equal(stateNoKey.skills.get("dev-kb"), undefined)
-  assert.equal(stateNoKey.tools.get("dev_kb"), undefined)
-  assert.deepEqual(stateNoKey.commands.map(({ name }) => name), ["sailing3d-refresh"])
-  await cleanupNoKey?.()
+  gatewayIds = [...ids]
+  const { context, state } = createContext({
+    connectKey: "connect-key",
+    emitEvents: ["credential.updated"],
+    eventDelayMs: 20,
+    options: { catalog: false },
+  })
+  const cleanup = await plugin.setup(context)
+  assert.ok(state.replacedModels.some(({ id }) => id === "glm-5.3-flash"))
 
-  // Default user group: API key present, but `/v1/models` does not return `dev-kb`
-  const { context: ctxDefault, state: stateDefault } = createContext({ connectKey: "default-user-key" })
-  const cleanupDefault = await plugin.setup(ctxDefault)
-  assert.equal(stateDefault.agents.get("kb-agent"), undefined)
-  assert.equal(stateDefault.skills.get("dev-kb"), undefined)
-  assert.equal(stateDefault.tools.get("dev_kb"), undefined)
-  assert.deepEqual(stateDefault.commands.map(({ name }) => name), ["sailing3d-refresh"])
-  await cleanupDefault?.()
+  gatewayIds = ids.filter((id) => id !== "glm-5.3-flash")
+  await new Promise((resolve) => setTimeout(resolve, 450))
+  assert.ok(state.reloads >= 1)
+  assert.ok(
+    !state.replacedModels.some(({ id }) => id === "glm-5.3-flash"),
+    "removed gateway model must not be resurrected by reload",
+  )
+  gatewayIds = [...ids]
+  await cleanup?.()
 }
 
-// 19. When a `dev-group` user connects (so `/v1/models` includes `dev-kb`),
-//     `@kb-agent`, `dev-kb` skill, `dev_kb` tool, and `/kb-*` commands are injected without
-//     triggering a remote models.dev fetch; logging out removes them again.
+// 17. `dev-kb` (if returned by `/v1/models`) is treated as a normal discovered model
+//     and does not trigger repeated remote models.dev fetches on subsequent refreshes.
 {
-  const fetchesBefore = remoteCatalogFetches
   gatewayIds = [...ids, "dev-kb"]
-  const options = { connectKey: undefined as string | undefined, emitEvents: ["credential.updated"], eventDelayMs: 30 }
-  const { context, state } = createContext(options)
+  const before = remoteCatalogFetches
+  const { context, state } = createContext({
+    connectKey: "connect-key",
+    emitEvents: ["models-dev.refreshed"],
+    eventDelayMs: 20,
+    options: { catalogFallback: "https://models.dev/api.json?case=17" },
+  })
+  const cleanup = await plugin.setup(context)
+  const devKb = state.replacedModels.find(({ id }) => id === "dev-kb")
+  assert.ok(devKb, "dev-kb should appear as a normal discovered model")
+  assert.equal(devKb.name, "dev-kb")
+  assert.equal(devKb.limit.context, 200_000)
+  assert.equal(remoteCatalogFetches, before + 1)
+
+  await new Promise((resolve) => setTimeout(resolve, 450))
+  assert.equal(remoteCatalogFetches, before + 1, "custom model ID must not refetch models.dev on every refresh")
+  gatewayIds = [...ids]
+  await cleanup?.()
+}
+
+// 18. Non-positive or overflowing refreshMs/refreshHours do not cause a tight polling loop.
+{
+  const fetchesBefore = gatewayFetches
+  const { context } = createContext({
+    connectKey: "connect-key",
+    options: { refreshMs: 0, refreshHours: 0, timeoutMs: 0, catalog: false },
+  })
+  const cleanup = await plugin.setup(context)
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal(gatewayFetches, fetchesBefore + 1, "refreshMs: 0 must fall back to default interval instead of polling tightly")
+  await cleanup?.()
+}
+
+// 19. resolveCatalogModel breaks equal-rank provider ties deterministically.
+{
+  gatewayIds = ["tie-break-model"]
+  const { context, state } = createContext({ connectKey: "connect-key", options: { catalogFallback: false } })
+  const cleanup = await plugin.setup(context)
+  const model = state.replacedModels.find(({ id }) => id === "tie-break-model")!
+  assert.equal(model.name, "From A", "should pick a-vendor over z-vendor deterministically")
+  assert.equal(model.limit.context, 32_000)
+  gatewayIds = [...ids]
+  await cleanup?.()
+}
+
+// 20. Forwarding aliases (`flash`, `pro`) receive default off/low/medium/high variants,
+//     non-thinking aliases (`local`, `dev-kb`) stay variant-free, and `mimo-v2.6-flash`
+//     prefers the official provider record.
+{
+  gatewayIds = ["flash", "pro", "local", "dev-kb", "mimo-v2.6-flash"]
+  const { context, state } = createContext({ connectKey: "connect-key", options: { catalogFallback: false } })
   const cleanup = await plugin.setup(context)
 
-  // Before /connect: nothing exposed
-  assert.equal(state.agents.get("kb-agent"), undefined)
-  assert.equal(state.skills.get("dev-kb"), undefined)
-  assert.equal(state.tools.get("dev_kb"), undefined)
-  assert.deepEqual(state.commands.map(({ name }) => name), ["sailing3d-refresh"])
+  const expectedDefault = [
+    { id: "off", body: { thinking: { type: "disabled" } } },
+    { id: "low", body: { reasoning_effort: "low" } },
+    { id: "medium", body: { reasoning_effort: "medium" } },
+    { id: "high", body: { reasoning_effort: "high" } },
+  ]
+  const flash = state.replacedModels.find(({ id }) => id === "flash")!
+  const pro = state.replacedModels.find(({ id }) => id === "pro")!
+  assert.deepEqual(flash.variants, expectedDefault)
+  assert.deepEqual(pro.variants, expectedDefault)
+  assert.equal(flash.limit.context, 1_000_000)
+  assert.equal(pro.limit.context, 1_000_000)
+  assert.deepEqual(state.replacedModels.find(({ id }) => id === "local")!.variants, [])
+  assert.deepEqual(state.replacedModels.find(({ id }) => id === "dev-kb")!.variants, [])
 
-  // User connects with a dev-group key
-  options.connectKey = "dev-group-key"
-  await new Promise((resolve) => setTimeout(resolve, 600))
+  const mimo = state.replacedModels.find(({ id }) => id === "mimo-v2.6-flash")!
+  assert.equal(mimo.name, "MiMo V2.6 Flash")
+  assert.deepEqual(mimo.variants, [{ id: "off", body: { thinking: { type: "disabled" } } }])
 
-  // Built-in dev-kb metadata prevents unnecessary models.dev fallback fetch
-  assert.equal(remoteCatalogFetches, fetchesBefore, "dev-kb must not trigger a remote models.dev fetch")
-  const devKbModel = state.addedModels.find(({ id }) => id === "dev-kb")
-  assert.ok(devKbModel, "expected dev-kb model to be registered")
-  assert.equal(devKbModel.name, "Dev-KB (研发知识库)")
-  assert.equal(devKbModel.capabilities.tools, false)
-
-  // @kb-agent subagent is registered
-  const kbAgent = state.agents.get("kb-agent")
-  assert.ok(kbAgent, "expected @kb-agent to be registered for dev-group user")
-  assert.equal(kbAgent.mode, "subagent")
-  assert.equal(kbAgent.model.id, "dev-kb")
-  assert.equal(kbAgent.model.providerID, "sailing3d")
-
-  // dev-kb skill is registered with autoinvoke
-  const kbSkill = state.skills.get("dev-kb")
-  assert.ok(kbSkill, "expected dev-kb skill to be registered for dev-group user")
-  assert.equal(kbSkill.autoinvoke, true)
-  assert.match(kbSkill.content, /@kb-agent/)
-  assert.match(kbSkill.content, /dev_kb/)
-
-  // dev_kb tool is registered and executes against /v1/chat/completions
-  const kbTool = state.tools.get("dev_kb")
-  assert.ok(kbTool, "expected dev_kb tool to be registered for dev-group user")
-  const toolResult = await kbTool.execute({ command: "/kb-add 项目专题 # OMS 指南 | 正文内容" })
-  assert.equal(lastChatRequest?.model, "dev-kb")
-  assert.equal(lastChatRequest?.messages?.[0]?.content, "/kb-add 项目专题 # OMS 指南 | 正文内容")
-  assert.match(String(toolResult.content), /\[dev-kb reply\] handled: \/kb-add 项目专题 # OMS 指南 \| 正文内容/)
-
-  // /kb-* commands are registered, forward to /v1/chat/completions (model: dev-kb),
-  // and trigger session.prompt so the OpenCode chat UI renders the turn
-  const commandNames = state.commands.map(({ name }) => name)
-  assert.ok(commandNames.includes("kb-help"))
-  assert.ok(commandNames.includes("kb-pref"))
-  assert.ok(commandNames.includes("kb-add"))
-  assert.ok(commandNames.includes("kb-edit"))
-  assert.ok(commandNames.includes("kb-del"))
-  assert.ok(commandNames.includes("kb-ask"))
-
-  const kbPrefCmd = state.commands.find(({ name }) => name === "kb-pref")!
-  await kbPrefCmd.execute({ sessionID: "ses_kb", prompt: { text: "优先使用 TypeScript" } })
-  assert.equal(lastChatRequest?.model, "dev-kb")
-  assert.equal(lastChatRequest?.messages?.[0]?.content, "/kb-pref 优先使用 TypeScript")
-  assert.equal(state.synthetic.at(-1)?.sessionID, "ses_kb")
-  assert.equal(state.synthetic.at(-1)?.description, "Sailing3D Dev-KB")
-  assert.match(state.synthetic.at(-1)?.text ?? "", /\[dev-kb reply\] handled: \/kb-pref 优先使用 TypeScript/)
-  assert.equal(state.prompts.at(-1)?.sessionID, "ses_kb")
-  assert.equal(state.prompts.at(-1)?.text, "/kb-pref 优先使用 TypeScript")
-
-  // Switching to a non-dev-group user removes @kb-agent, dev-kb skill, dev_kb tool, and /kb-* commands
-  gatewayIds = ids
-  const refreshCmd = state.commands.find(({ name }) => name === "sailing3d-refresh")!
-  await refreshCmd.execute({ sessionID: "ses_kb" })
-  assert.equal(state.agents.get("kb-agent"), undefined, "expected @kb-agent to be removed when dev-kb is no longer in /v1/models")
-  assert.equal(state.skills.get("dev-kb"), undefined, "expected dev-kb skill to be removed when dev-kb is no longer in /v1/models")
-  assert.equal(state.tools.get("dev_kb"), undefined, "expected dev_kb tool to be removed when dev-kb is no longer in /v1/models")
-  assert.deepEqual(state.commands.map(({ name }) => name), ["sailing3d-refresh"])
-
+  gatewayIds = [...ids]
   await cleanup?.()
 }
 
@@ -843,8 +710,7 @@ await rm(catalogDir, { recursive: true, force: true })
 console.log(
   JSON.stringify({
     provider: "sailing3d",
-    scenarios: 19,
+    scenarios: 20,
     modelCount: ids.length,
   }),
 )
-
