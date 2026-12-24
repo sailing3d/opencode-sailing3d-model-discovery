@@ -193,12 +193,13 @@ type Variant = {
 // an order, and a stable one keeps the menu from moving between refreshes.
 const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
-// Forwarding aliases exposed by the Sailing3D gateway (`flash`, `pro`) do not
-// exist in models.dev, so they receive a generic reasoning-level set and a 1M
-// context window when the catalog provides no entry. Non-thinking aliases
-// (`local`, `dev-kb`, embedding/small models) are intentionally excluded.
+// Forwarding aliases exposed by the Sailing3D gateway (`flash`, `flash-strict`,
+// `pro`) do not exist in models.dev, so they receive a generic reasoning-level
+// set and a 1M context window when the catalog provides no entry. Non-thinking
+// aliases (`local`, `dev-kb`, embedding/small models) are intentionally excluded.
 const FORWARDED_MODEL_DEFAULTS: Record<string, { efforts: readonly string[]; contextLimit: number }> = {
   flash: { efforts: ["off", "low", "medium", "high"], contextLimit: 1_000_000 },
+  "flash-strict": { efforts: ["off", "low", "medium", "high"], contextLimit: 1_000_000 },
   pro: { efforts: ["off", "low", "medium", "high"], contextLimit: 1_000_000 },
 }
 

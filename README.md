@@ -172,7 +172,7 @@ provider 优先级，同优先级时按 provider 名称字典序稳定选择，�
   `minimal` / `medium` / `xhigh` / `max` 不报错但也无效。只想要可用档位时用 `variantEfforts`
   收窄，例如 `["off", "low", "high"]`。
 - 配置里手写的非空 `variants` **优先**于自动生成的结果（按模型 id 覆盖）；空的 `[]` 不会挡住自动生成。
-- 自动生成的变体只依赖 models.dev 元数据（`flash` / `pro` 这类网关转发别名在 catalog 无元数据时默认提供 `off` / `low` / `medium` / `high` 与 `1M` 上下文；`local` / `dev-kb` 等不思考模型不生成变体）：设 `catalog: false` 或其它模型在 models.dev 没有 `reasoning_options` 时，不会生成变体。
+- 自动生成的变体只依赖 models.dev 元数据（`flash` / `flash-strict` / `pro` 这类网关转发别名在 catalog 无元数据时默认提供 `off` / `low` / `medium` / `high` 与 `1M` 上下文；`local` / `dev-kb` 等不思考模型不生成变体）：设 `catalog: false` 或其它模型在 models.dev 没有 `reasoning_options` 时，不会生成变体。
 
 ## 排查
 

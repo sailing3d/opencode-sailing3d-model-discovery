@@ -674,11 +674,11 @@ process.env.SAILING3D_API_KEY = "env-key"
   await cleanup?.()
 }
 
-// 20. Forwarding aliases (`flash`, `pro`) receive default off/low/medium/high variants,
-//     non-thinking aliases (`local`, `dev-kb`) stay variant-free, and `mimo-v2.6-flash`
-//     prefers the official provider record.
+// 20. Forwarding aliases (`flash`, `flash-strict`, `pro`) receive default off/low/medium/high
+//     variants and 1M context, non-thinking aliases (`local`, `dev-kb`) stay variant-free,
+//     and `mimo-v2.6-flash` prefers the official provider record.
 {
-  gatewayIds = ["flash", "pro", "local", "dev-kb", "mimo-v2.6-flash"]
+  gatewayIds = ["flash", "flash-strict", "pro", "local", "dev-kb", "mimo-v2.6-flash"]
   const { context, state } = createContext({ connectKey: "connect-key", options: { catalogFallback: false } })
   const cleanup = await plugin.setup(context)
 
@@ -689,10 +689,13 @@ process.env.SAILING3D_API_KEY = "env-key"
     { id: "high", body: { reasoning_effort: "high" } },
   ]
   const flash = state.replacedModels.find(({ id }) => id === "flash")!
+  const flashStrict = state.replacedModels.find(({ id }) => id === "flash-strict")!
   const pro = state.replacedModels.find(({ id }) => id === "pro")!
   assert.deepEqual(flash.variants, expectedDefault)
+  assert.deepEqual(flashStrict.variants, expectedDefault)
   assert.deepEqual(pro.variants, expectedDefault)
   assert.equal(flash.limit.context, 1_000_000)
+  assert.equal(flashStrict.limit.context, 1_000_000)
   assert.equal(pro.limit.context, 1_000_000)
   assert.deepEqual(state.replacedModels.find(({ id }) => id === "local")!.variants, [])
   assert.deepEqual(state.replacedModels.find(({ id }) => id === "dev-kb")!.variants, [])
